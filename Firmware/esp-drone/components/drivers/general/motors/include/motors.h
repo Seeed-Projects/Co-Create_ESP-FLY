@@ -65,10 +65,17 @@
     #define MOTOR4_GPIO  CONFIG_MOTOR04_PIN        // M4 for ESP32FC
 #endif
 
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+#define MOT_PWM_CH1  2
+#define MOT_PWM_CH2  3
+#define MOT_PWM_CH3  4
+#define MOT_PWM_CH4  5
+#else
 #define MOT_PWM_CH1  4      // Motor M1 pwmchannel
 #define MOT_PWM_CH2  5      // Motor M2 pwmchannel
 #define MOT_PWM_CH3  6      // Motor M3 pwmchannel
-#define MOT_PWM_CH4  7      // Motor M4 pwmchannel     
+#define MOT_PWM_CH4  7      // Motor M4 pwmchannel
+#endif
 
 // Test defines
 #define MOTORS_TEST_RATIO         (uint16_t)(0.2*(1<<16))
@@ -161,7 +168,7 @@ bool pwm_timmer_init();
 /**
  * Initialisation. Will set all motors ratio to 0%
  */
-void motorsInit(const MotorPerifDef **motorMapSelect);
+void motorsInit(const MotorPerifDef **motorMapSelect, bool reverseGpioOrder);
 
 /**
  * DeInitialisation. Reset to default
@@ -173,6 +180,7 @@ void motorsDeInit(const MotorPerifDef **motorMapSelect);
  * the sequence M1 to M4.
  */
 bool motorsTest(void);
+void motorsRunStartupSequence(void);
 
 /**
  * Set the PWM ratio of the motor 'id'

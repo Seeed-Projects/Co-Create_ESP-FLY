@@ -32,6 +32,7 @@
 #include "pm_esplane.h"
 #include "log.h"
 #define DEBUG_MODULE "MOTORS"
+#define MOTORS_PWM_FREQ_HZ 24000
 #include "debug_cf.h"
 
 static uint16_t motorsConvBitsTo16(uint16_t bits);
@@ -107,7 +108,7 @@ bool pwm_timmer_init()
      */
     ledc_timer_config_t ledc_timer = {
         .duty_resolution = MOTORS_PWM_BITS, // resolution of PWM duty
-        .freq_hz = 15000,					// frequency of PWM signal
+        .freq_hz = MOTORS_PWM_FREQ_HZ,
         .speed_mode = LEDC_LOW_SPEED_MODE, // timer mode
         .timer_num = LEDC_TIMER_0,			// timer index
         // .clk_cfg = LEDC_AUTO_CLK,              // Auto select the source clock
@@ -125,7 +126,7 @@ bool pwm_timmer_init()
 /* Public functions */
 
 //Initialization. Will set all motors ratio to 0%
-void motorsInit(const MotorPerifDef **motorMapSelect)
+void motorsInit(const MotorPerifDef **motorMapSelect, bool reverseGpioOrder)
 {
     int i;
 
@@ -140,6 +141,19 @@ void motorsInit(const MotorPerifDef **motorMapSelect)
         return;
     }
 
+    if (reverseGpioOrder) {
+        for (i = 0; i < NBR_OF_MOTORS / 2; i++) {
+            const int opposite = NBR_OF_MOTORS - 1 - i;
+            const int gpio = motors_channel[i].gpio_num;
+            motors_channel[i].gpio_num = motors_channel[opposite].gpio_num;
+            motors_channel[opposite].gpio_num = gpio;
+        }
+    }
+
+    DEBUG_PRINTI("Motor GPIOs M1-M4: %d, %d, %d, %d; PWM %d Hz\n",
+                 motors_channel[0].gpio_num, motors_channel[1].gpio_num,
+                 motors_channel[2].gpio_num, motors_channel[3].gpio_num,
+                 MOTORS_PWM_FREQ_HZ);
     for (i = 0; i < NBR_OF_MOTORS; i++) {
         ledc_channel_config(&motors_channel[i]);
     }
@@ -156,25 +170,27 @@ void motorsDeInit(const MotorPerifDef **motorMapSelect)
 
 bool motorsTest(void)
 {
-    int i;
+    // Startup self-test runs before IMU calibration. Verify PWM is initialized
+    // without energizing motors.
+    return isInit;
+}
 
-    for (i = 0; i < sizeof(MOTORS) / sizeof(*MOTORS); i++) {
-        if (motorMap[i]->drvType == BRUSHED) {
-#ifdef ACTIVATE_STARTUP_SOUND
-            motorsBeep(MOTORS[i], true, testsound[i], (uint16_t)(MOTORS_TIM_BEEP_CLK_FREQ / A4) / 20);
-            vTaskDelay(M2T(MOTORS_TEST_ON_TIME_MS));
-            motorsBeep(MOTORS[i], false, 0, 0);
-            vTaskDelay(M2T(MOTORS_TEST_DELAY_TIME_MS));
-#else
-            motorsSetRatio(MOTORS[i], MOTORS_TEST_RATIO);
-            vTaskDelay(M2T(MOTORS_TEST_ON_TIME_MS));
-            motorsSetRatio(MOTORS[i], 0);
-            vTaskDelay(M2T(MOTORS_TEST_DELAY_TIME_MS));
-#endif
-        }
+void motorsRunStartupSequence(void)
+{
+    if (!isInit) {
+        return;
     }
 
-    return isInit;
+    for (unsigned i = 0; i < NBR_OF_MOTORS; ++i) {
+        const uint32_t motor = MOTORS[i];
+        if (motorMap[motor]->drvType != BRUSHED) {
+            continue;
+        }
+        motorsSetRatio(motor, MOTORS_TEST_RATIO);
+        vTaskDelay(M2T(MOTORS_TEST_ON_TIME_MS));
+        motorsSetRatio(motor, 0);
+        vTaskDelay(M2T(MOTORS_TEST_DELAY_TIME_MS));
+    }
 }
 
 // Ithrust is thrust mapped for 65536 <==> 60 grams
@@ -219,7 +235,10 @@ int motorsGetRatio(uint32_t id)
 
 void motorsBeep(int id, bool enable, uint16_t frequency, uint16_t ratio)
 {
-    uint32_t freq_hz = 15000;
+    if (!isInit) {
+        return;
+    }
+    uint32_t freq_hz = MOTORS_PWM_FREQ_HZ;
     ASSERT(id < NBR_OF_MOTORS);
     if (ratio != 0) {
         ratio = (uint16_t)(0.05*(1<<16));

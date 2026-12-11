@@ -2,6 +2,7 @@ menu "ESPDrone Config"
 
     choice
         prompt "ESP_Drone hardware version"
+        default TARGET_ESP32_S2_DRONE_V1_2 if IDF_TARGET_ESP32C3
         default TARGET_ESP32_S2_DRONE_V1_2 if IDF_TARGET_ESP32S3
         default TARGET_ESP32_S2_DRONE_V1_2 if IDF_TARGET_ESP32S2
         default TARGET_ESPLANE_V1 if IDF_TARGET_ESP32
@@ -13,8 +14,20 @@ menu "ESPDrone Config"
             bool "esplane with esp32-s2 onboard"
 
         config TARGET_ESP32_S2_DRONE_V1_2
-            bool "esp-drone with ESP32-S2/ESP32-S3 onboard"
+            bool "esp-drone with ESP32-S2/ESP32-S3/ESP32-C3 onboard"
 
+    endchoice
+
+    choice ESP_FLY_C3_BOARD
+        prompt "ESP-FLY ESP32-C3 board"
+        depends on IDF_TARGET_ESP32C3
+        default ESP_FLY_C3_XIAO
+
+        config ESP_FLY_C3_XIAO
+            bool "Seeed Studio XIAO ESP32-C3"
+
+        config ESP_FLY_C3_SUPERMINI
+            bool "ESP32-C3 SuperMini"
     endchoice
 
     choice
@@ -38,6 +51,7 @@ menu "ESPDrone Config"
                 This enables the udp_server_rx2_task of wifi.
         config ENABLE_POSITION_HOLD_MODE
             bool "Enable position hold mode"
+            depends on !IDF_TARGET_ESP32C3
             default y
             help
                 This enables position hold mode when pmw3901 sensors available.
@@ -74,6 +88,7 @@ menu "ESPDrone Config"
             default 1024 if IDF_TARGET_ESP32
             default 512 if IDF_TARGET_ESP32S2
             default 1024 if IDF_TARGET_ESP32S3
+            default 1024 if IDF_TARGET_ESP32C3
 
     endmenu
 
@@ -81,6 +96,7 @@ menu "ESPDrone Config"
 
         config BUZZER_ON
             bool "enable buzzer to play sound"
+            default n if IDF_TARGET_ESP32C3
             default y
 
         config BUZ1_PIN_POS
@@ -110,6 +126,8 @@ menu "ESPDrone Config"
     menu "sensors config"
         config I2C0_PIN_SDA
             int "I2C0_PIN_SDA GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 6 if IDF_TARGET_ESP32C3
             range 0 34 if TARGET_ESPLANE_V1
             default 21 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -121,6 +139,8 @@ menu "ESPDrone Config"
 
         config I2C0_PIN_SCL
             int "I2C0_PIN_SCL GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 7 if IDF_TARGET_ESP32C3
             range 0 34 if TARGET_ESPLANE_V1
             default 22 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -198,6 +218,9 @@ menu "ESPDrone Config"
 
         config MPU_PIN_INT
             int "MPU_PIN_INT GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 9 if ESP_FLY_C3_XIAO
+            default 8 if ESP_FLY_C3_SUPERMINI
             range 0 34 if TARGET_ESPLANE_V1
             default 19 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -209,6 +232,9 @@ menu "ESPDrone Config"
 
         config ADC1_PIN
             int "EXT01_PIN GPIO number"
+            range 0 4 if IDF_TARGET_ESP32C3
+            default 3 if ESP_FLY_C3_XIAO
+            default 0 if ESP_FLY_C3_SUPERMINI
             range 32 39 if TARGET_ESPLANE_V1
             default 35 if TARGET_ESPLANE_V1
             range 1 10 if TARGET_ESPLANE_V2_S2
@@ -233,6 +259,9 @@ menu "ESPDrone Config"
     menu "led config"
         config LED_PIN_BLUE
             int "LED_PIN_BLUE GPIO number"
+            range -1 21 if IDF_TARGET_ESP32C3
+            default 10 if ESP_FLY_C3_XIAO
+            default 9 if ESP_FLY_C3_SUPERMINI
             range 0 34 if TARGET_ESPLANE_V1
             default 18 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -244,6 +273,8 @@ menu "ESPDrone Config"
 
         config LED_PIN_GREEN
             int "LED_PIN_GREEN GPIO number"
+            range -1 21 if IDF_TARGET_ESP32C3
+            default -1 if IDF_TARGET_ESP32C3
             range 0 34 if TARGET_ESPLANE_V1
             default 5 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -255,6 +286,8 @@ menu "ESPDrone Config"
 
         config LED_PIN_RED
             int "LED_PIN_RED GPIO number"
+            range -1 21 if IDF_TARGET_ESP32C3
+            default 21 if IDF_TARGET_ESP32C3
             range 0 34 if TARGET_ESPLANE_V1
             default 23 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -281,6 +314,8 @@ menu "ESPDrone Config"
 
         config MOTOR01_PIN
             int "MOTOR01_PIN GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 2 if IDF_TARGET_ESP32C3
             range 0 34 if TARGET_ESPLANE_V1
             default 4 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -292,6 +327,9 @@ menu "ESPDrone Config"
 
         config MOTOR02_PIN
             int "MOTOR02_PIN GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 4 if ESP_FLY_C3_XIAO
+            default 3 if ESP_FLY_C3_SUPERMINI
             range 0 34 if TARGET_ESPLANE_V1
             default 33 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -303,6 +341,9 @@ menu "ESPDrone Config"
 
         config MOTOR03_PIN
             int "MOTOR03_PIN GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 5 if ESP_FLY_C3_XIAO
+            default 4 if ESP_FLY_C3_SUPERMINI
             range 0 34 if TARGET_ESPLANE_V1
             default 32 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2
@@ -314,6 +355,9 @@ menu "ESPDrone Config"
 
         config MOTOR04_PIN
             int "MOTOR04_PIN GPIO number"
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 8 if ESP_FLY_C3_XIAO
+            default 5 if ESP_FLY_C3_SUPERMINI
             range 0 34 if TARGET_ESPLANE_V1
             default 25 if TARGET_ESPLANE_V1
             range 0 43 if TARGET_ESPLANE_V2_S2

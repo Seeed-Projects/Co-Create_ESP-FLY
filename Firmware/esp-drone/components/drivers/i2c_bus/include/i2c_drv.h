@@ -57,6 +57,7 @@ extern I2cDrv sensorsBus;
  * Initialize i2c peripheral as defined by static I2cDef structs.
  */
 void i2cdrvInit(I2cDrv *i2c);
+bool i2cdrvConfigureSensorPins(uint32_t sda, uint32_t scl);
 
 /**
  * Send or receive a message over the I2C bus.

@@ -34,6 +34,7 @@
 #include "num.h"
 #include "platform.h"
 #include "motors.h"
+#include "sensors_mpu6050_hm5883L_ms5611.h"
 #define DEBUG_MODULE "PWR_DIST"
 #include "debug_cf.h"
 
@@ -61,7 +62,14 @@ static uint32_t idleThrust = DEFAULT_IDLE_THRUST;
 
 void powerDistributionInit(void)
 {
-  motorsInit(platformConfigGetMotorMapping());
+  if (sensorsPrimaryImuReady()) {
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+    const bool reverseGpioOrder = sensorsUsingMpu6050();
+#else
+    const bool reverseGpioOrder = false;
+#endif
+    motorsInit(platformConfigGetMotorMapping(), reverseGpioOrder);
+  }
 }
 
 bool powerDistributionTest(void)

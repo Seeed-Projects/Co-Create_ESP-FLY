@@ -38,6 +38,9 @@ static esp_adc_cal_characteristics_t *adc_chars;
 static const adc_channel_t channel = ADC_CHANNEL_7; //GPIO35 if ADC1
 #elif defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3)
 static const adc_channel_t channel = ADC_CHANNEL_1;     // GPIO2 if ADC1
+#elif defined(CONFIG_IDF_TARGET_ESP32C3)
+// On C3, ADC1 channels 0 through 4 map to GPIO0 through GPIO4.
+static const adc_channel_t channel = (adc_channel_t)CONFIG_ADC1_PIN;
 #endif
 
 static const adc_bits_width_t width = ADC_WIDTH_MAX-1;

@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "driver/gpio.h"
 
 #include "stm32_legacy.h"
 #include "i2c_drv.h"
@@ -53,7 +54,7 @@
 static bool isinit_i2cPort[2] = {0, 0};
 
 // Cost definitions of busses
-static const I2cDef sensorBusDef = {
+static I2cDef sensorBusDef = {
     .i2cPort            = I2C_NUM_0,
     .i2cClockSpeed      = I2C_DEFAULT_SENSORS_CLOCK_SPEED,
     .gpioSCLPin         = CONFIG_I2C0_PIN_SCL,
@@ -65,6 +66,7 @@ I2cDrv sensorsBus = {
     .def                = &sensorBusDef,
 };
 
+#if SOC_I2C_NUM > 1
 static const I2cDef deckBusDef = {
     .i2cPort            = I2C_NUM_1,
     .i2cClockSpeed      = I2C_DEFAULT_DECK_CLOCK_SPEED,
@@ -76,6 +78,7 @@ static const I2cDef deckBusDef = {
 I2cDrv deckBus = {
     .def                = &deckBusDef,
 };
+#endif
 
 static void i2cdrvInitBus(I2cDrv *i2c)
 {
@@ -97,8 +100,29 @@ static void i2cdrvInitBus(I2cDrv *i2c)
     }
 
     DEBUG_PRINTI(" i2c %d driver install return = %d", i2c->def->i2cPort, err);
-    i2c->isBusFreeMutex = xSemaphoreCreateMutex();
-    isinit_i2cPort[i2c->def->i2cPort] = true;
+    if (err == ESP_OK) {
+        if (!i2c->isBusFreeMutex) {
+            i2c->isBusFreeMutex = xSemaphoreCreateMutex();
+        }
+        isinit_i2cPort[i2c->def->i2cPort] = true;
+    }
+}
+
+// Only called during startup, before sensor tasks can use I2C0.
+bool i2cdrvConfigureSensorPins(uint32_t sda, uint32_t scl)
+{
+    if (isinit_i2cPort[I2C_NUM_0]) {
+        if (i2c_driver_delete(I2C_NUM_0) != ESP_OK) {
+            return false;
+        }
+        isinit_i2cPort[I2C_NUM_0] = false;
+        gpio_reset_pin(sensorBusDef.gpioSDAPin);
+        gpio_reset_pin(sensorBusDef.gpioSCLPin);
+    }
+    sensorBusDef.gpioSDAPin = sda;
+    sensorBusDef.gpioSCLPin = scl;
+    i2cdrvInitBus(&sensorsBus);
+    return isinit_i2cPort[I2C_NUM_0] && sensorsBus.isBusFreeMutex != NULL;
 }
 
 

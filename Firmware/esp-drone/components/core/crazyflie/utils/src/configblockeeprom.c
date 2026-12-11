@@ -123,8 +123,13 @@ int configblockInit(void)
   if(isInit)
     return 0;
 
+#if SOC_I2C_NUM > 1
   i2cdevInit(I2C1_DEV);
   eepromInit(I2C1_DEV);
+#else
+  // The ESP-Drone EEPROM implementation uses internal flash.
+  eepromInit(NULL);
+#endif
 
   // Because of strange behavior from I2C device during expansion port test
   // the first read needs to be discarded

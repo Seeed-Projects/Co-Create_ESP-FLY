@@ -258,6 +258,9 @@ static void stabilizerTask(void* param)
   while(!sensorsAreCalibrated()) {
     vTaskDelayUntil(&lastWakeTime, F2T(RATE_MAIN_LOOP));
   }
+
+  motorsRunStartupSequence();
+
   // Initialize tick to something else then 0
   tick = 1;
 

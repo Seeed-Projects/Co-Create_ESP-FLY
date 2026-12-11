@@ -53,6 +53,7 @@
 
 #include "i2cdev.h"
 // #include "lps25h.h"
+#include "lsm6dsv16x.h"
 #include "mpu6050.h"
 #include "hmc5883l.h"
 #include "ms5611.h"
@@ -82,14 +83,21 @@
 // #define SENSORS_ENABLE_MAG_HM5883L
 // #define SENSORS_ENABLE_PRESSURE_MS5611
 //#define SENSORS_ENABLE_RANGE_VL53L0X
+#ifndef CONFIG_IDF_TARGET_ESP32C3
 #define SENSORS_ENABLE_RANGE_VL53L1X
 #define SENSORS_ENABLE_FLOW_PMW3901
+#endif
 
-#define SENSORS_GYRO_FS_CFG MPU6050_GYRO_FS_2000
-#define SENSORS_DEG_PER_LSB_CFG MPU6050_DEG_PER_LSB_2000
+// Both IMUs use +/-2000 dps and +/-16 g, but their gyro sensitivity differs.
+static float gyroDegreesPerLsb = 0.07f;
+#define SENSORS_DEG_PER_LSB_CFG gyroDegreesPerLsb
+#define SENSORS_G_PER_LSB_CFG 0.000488f
+#define SENSORS_LSM6DSV16X_ODR_HZ 960.0f
+#define SENSORS_MPU6050_ODR_HZ 1000.0f
 
-#define SENSORS_ACCEL_FS_CFG MPU6050_ACCEL_FS_16
-#define SENSORS_G_PER_LSB_CFG MPU6050_G_PER_LSB_16
+typedef enum { IMU_NONE, IMU_LSM6DSV16X, IMU_MPU6050 } ImuType;
+static ImuType imuType;
+static uint8_t mpuAddress;
 
 #define SENSORS_VARIANCE_MAN_TEST_TIMEOUT M2T(2000) // Timeout in ms
 #define SENSORS_MAN_TEST_LEVEL_MAX 5.0f             // Max degrees off
@@ -98,9 +106,9 @@
 #define SENSORS_ACC_SCALE_SAMPLES 200
 #define SENSORS_GYRO_BIAS_CALCULATE_STDDEV
 
-// Buffer length for MPU9250 slave reads
+// LSM6DSV16X INT1 data-ready pin and contiguous gyro/accel register block.
 #define GPIO_INTA_MPU6050_IO CONFIG_MPU_PIN_INT
-#define SENSORS_MPU6050_BUFF_LEN 14
+#define SENSORS_LSM6DSV16X_BUFF_LEN 12
 #define SENSORS_MAG_BUFF_LEN 8
 #define SENSORS_BARO_BUFF_S_P_LEN MS5611_D1D2_SIZE
 #define SENSORS_BARO_BUFF_T_LEN MS5611_D1D2_SIZE
@@ -115,6 +123,8 @@
 #define GYRO_VARIANCE_THRESHOLD_X (GYRO_VARIANCE_BASE)
 #define GYRO_VARIANCE_THRESHOLD_Y (GYRO_VARIANCE_BASE)
 #define GYRO_VARIANCE_THRESHOLD_Z (GYRO_VARIANCE_BASE)
+#define CALIBRATION_ACCEL_MIN_G 0.85f
+#define CALIBRATION_ACCEL_MAX_G 1.15f
 #define ESP_INTR_FLAG_DEFAULT 0
 
 #define PITCH_CALIB (CONFIG_PITCH_CALIB*1.0/100)
@@ -145,6 +155,9 @@ static xSemaphoreHandle dataReady;
 static bool isInit = false;
 static sensorData_t sensorData;
 static volatile uint64_t imuIntTimestamp;
+static volatile uint32_t lsm6dsv16xInterruptCount;
+static uint32_t lsm6dsv16xSampleCount;
+static uint32_t lsm6dsv16xReadErrorCount;
 
 static Axis3i16 gyroRaw;
 static Axis3i16 accelRaw;
@@ -190,12 +203,11 @@ float cosRoll;
 float sinRoll;
 
 // This buffer needs to hold data from all sensors
-static uint8_t buffer[SENSORS_MPU6050_BUFF_LEN + SENSORS_MAG_BUFF_LEN + SENSORS_BARO_BUFF_LEN] = {0};
+static uint8_t buffer[SENSORS_LSM6DSV16X_BUFF_LEN + SENSORS_MAG_BUFF_LEN + SENSORS_BARO_BUFF_LEN] = {0};
 
-static void processAccGyroMeasurements(const uint8_t *buffer);
+static void processAccGyroMeasurements(void);
 static void processMagnetometerMeasurements(const uint8_t *buffer);
 static void processBarometerMeasurements(const uint8_t *buffer);
-static void sensorsSetupSlaveRead(void);
 
 #ifdef GYRO_GYRO_BIAS_LIGHT_WEIGHT
 static bool processGyroBiasNoBuffer(int16_t gx, int16_t gy, int16_t gz, Axis3f *gyroBiasOut);
@@ -204,6 +216,8 @@ static bool processGyroBias(int16_t gx, int16_t gy, int16_t gz, Axis3f *gyroBias
 #endif
 static bool processAccScale(int16_t ax, int16_t ay, int16_t az);
 static void sensorsBiasObjInit(BiasObj *bias);
+static void sensorsResetBiasCalibration(void);
+static bool sensorsCalibrationSampleIsStable(int16_t ax, int16_t ay, int16_t az);
 static void sensorsCalculateVarianceAndMean(BiasObj *bias, Axis3f *varOut, Axis3f *meanOut);
 static void sensorsCalculateBiasMean(BiasObj *bias, Axis3i32 *meanOut);
 static void sensorsAddBiasValue(BiasObj *bias, int16_t x, int16_t y, int16_t z);
@@ -245,56 +259,86 @@ bool sensorsMpu6050Hmc5883lMs5611AreCalibrated()
     return gyroBiasFound;
 }
 
+bool sensorsUsingMpu6050(void)
+{
+    return isInit && imuType == IMU_MPU6050;
+}
+
+bool sensorsPrimaryImuReady(void)
+{
+    return isInit;
+}
+
+static bool readMpuIdentity(uint8_t address)
+{
+    uint8_t id;
+    return i2cdevReadByte(I2C0_DEV, address, MPU6050_RA_WHO_AM_I, &id) &&
+           id == 0x68; // AD0 changes the I2C address, not WHO_AM_I.
+}
+
+static int16_t readBigEndian16(const uint8_t *bytes)
+{
+    return (int16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
+}
+
+static bool readImuSample(Axis3i16 *accel, Axis3i16 *gyro)
+{
+    if (imuType == IMU_LSM6DSV16X) {
+        return lsm6dsv16xGetMotion6(&accel->y, &accel->x, &accel->z,
+                                    &gyro->y, &gyro->x, &gyro->z);
+    }
+    if (imuType != IMU_MPU6050) {
+        return false;
+    }
+    uint8_t raw[14];
+    if (!i2cdevReadReg8(I2C0_DEV, mpuAddress, MPU6050_RA_ACCEL_XOUT_H,
+                        sizeof(raw), raw)) {
+        return false;
+    }
+    // Preserve the original MPU6050 board's X/Y mapping.
+    accel->y = readBigEndian16(&raw[0]);
+    accel->x = readBigEndian16(&raw[2]);
+    accel->z = readBigEndian16(&raw[4]);
+    gyro->y = readBigEndian16(&raw[8]);
+    gyro->x = readBigEndian16(&raw[10]);
+    gyro->z = readBigEndian16(&raw[12]);
+    return true;
+}
+
 static void sensorsTask(void *param)
 {
     //TODO:
     systemWaitStart();
     vTaskDelay(M2T(200));
-    DEBUG_PRINTD("xTaskCreate sensorsTask IN");
-    sensorsSetupSlaveRead(); //
-    DEBUG_PRINTD("xTaskCreate sensorsTask SetupSlave done");
 
     while (1) {
+        // GPIO8 wakes the task on data-ready. Keep the existing timeout
+        // fallback in case the interrupt edge is missed.
+        xSemaphoreTake(sensorsDataReady, pdMS_TO_TICKS(5));
+        sensorData.interruptTimestamp = imuIntTimestamp;
 
-        /* mpu6050 interrupt trigger: data is ready to be read */
-        if (pdTRUE == xSemaphoreTake(sensorsDataReady, portMAX_DELAY)) {
-            sensorData.interruptTimestamp = imuIntTimestamp;
-
-            /* sensors step 1-read data from I2C */
-            uint8_t dataLen = (uint8_t)(SENSORS_MPU6050_BUFF_LEN +
-                                        (isMagnetometerPresent ? SENSORS_MAG_BUFF_LEN : 0) +
-                                        (isBarometerPresent ? SENSORS_BARO_BUFF_LEN : 0));
-            i2cdevReadReg8(I2C0_DEV, MPU6050_ADDRESS_AD0_LOW, MPU6050_RA_ACCEL_XOUT_H, dataLen, buffer);
-
-            /* sensors step 2-process the respective data */
-            processAccGyroMeasurements(&(buffer[0]));
-
-            if (isMagnetometerPresent) {
-                processMagnetometerMeasurements(&(buffer[SENSORS_MPU6050_BUFF_LEN]));
-            }
-
-            if (isBarometerPresent) {
-                processBarometerMeasurements(&(buffer[isMagnetometerPresent ? SENSORS_MPU6050_BUFF_LEN + SENSORS_MAG_BUFF_LEN : SENSORS_MPU6050_BUFF_LEN]));
-            }
-
-            /* sensors step 3- queue sensors data  on the output queues */
-            xQueueOverwrite(accelerometerDataQueue, &sensorData.acc);
-            xQueueOverwrite(gyroDataQueue, &sensorData.gyro);
-
-            if (isMagnetometerPresent) {
-                xQueueOverwrite(magnetometerDataQueue, &sensorData.mag);
-            }
-
-            if (isBarometerPresent) {
-                xQueueOverwrite(barometerDataQueue, &sensorData.baro);
-            }
-
-            /* sensors step 4- Unlock stabilizer task */
+        if (!readImuSample(&accelRaw, &gyroRaw)) {
+            lsm6dsv16xReadErrorCount++;
+            /* Always release the stabilizer, even when an I2C transaction
+             * fails. Otherwise the last PWM command remains active and a
+             * motor can stay powered after the throttle is released.
+             */
             xSemaphoreGive(dataReady);
-#ifdef DEBUG_EP2
-            DEBUG_PRINT_LOCAL("ax = %f,  ay = %f,  az = %f,  gx = %f,  gy = %f,  gz = %f , hx = %f , hy = %f, hz =%f \n", sensorData.acc.x, sensorData.acc.y, sensorData.acc.z, sensorData.gyro.x, sensorData.gyro.y, sensorData.gyro.z, sensorData.mag.x, sensorData.mag.y, sensorData.mag.z);
-#endif
+            continue;
         }
+        lsm6dsv16xSampleCount++;
+        processAccGyroMeasurements();
+
+        // The old MPU6050 internal I2C master was also used for optional
+        // magnetometer/barometer reads. Those features remain disabled
+        // for this first LSM6DSV16X integration.
+
+        /* sensors step 3- queue sensors data  on the output queues */
+        xQueueOverwrite(accelerometerDataQueue, &sensorData.acc);
+        xQueueOverwrite(gyroDataQueue, &sensorData.gyro);
+
+        /* sensors step 4- Unlock stabilizer task */
+        xSemaphoreGive(dataReady);
     }
 }
 
@@ -337,13 +381,13 @@ void processMagnetometerMeasurements(const uint8_t *buffer)
     }
 }
 
-void processAccGyroMeasurements(const uint8_t *buffer)
+void processAccGyroMeasurements(void)
 {
     /*  Note the ordering to correct the rotated 90º IMU coordinate system */
 
     Axis3f accScaled;
 
-#ifdef CONFIG_TARGET_ESPLANE_V1
+#if 0
     /* sensors step 2.1 read from buffer */
     /*
     accelRaw.x = (((int16_t)buffer[0]) << 8) | buffer[1];
@@ -359,31 +403,41 @@ void processAccGyroMeasurements(const uint8_t *buffer)
     gyroRaw.y = (((int16_t)buffer[8]) << 8) | buffer[9];
     gyroRaw.x = (((int16_t)buffer[10]) << 8) | buffer[11];
     gyroRaw.z = (((int16_t)buffer[12]) << 8) | buffer[13];
-#else
-    /* sensors step 2.1 read from buffer */
-    accelRaw.y = (((int16_t)buffer[0]) << 8) | buffer[1];
-    accelRaw.x = (((int16_t)buffer[2]) << 8) | buffer[3];
-    accelRaw.z = (((int16_t)buffer[4]) << 8) | buffer[5];
-    gyroRaw.y = (((int16_t)buffer[8]) << 8) | buffer[9];
-    gyroRaw.x = (((int16_t)buffer[10]) << 8) | buffer[11];
-    gyroRaw.z = (((int16_t)buffer[12]) << 8) | buffer[13];
 #endif
 
 #ifdef GYRO_BIAS_LIGHT_WEIGHT
     gyroBiasFound = processGyroBiasNoBuffer(gyroRaw.x, gyroRaw.y, gyroRaw.z, &gyroBias);
 #else
-    /* sensors step 2.2 Calculates the gyro bias first when the  variance is below threshold */
-    gyroBiasFound = processGyroBias(gyroRaw.x, gyroRaw.y, gyroRaw.z, &gyroBias);
+    /* Do not allow startup calibration to collect samples while the craft is
+     * being moved or accelerated. The old implementation only checked gyro
+     * variance, so a moving craft could still acquire a bad bias and then
+     * produce apparently random motor corrections.
+     */
+    if (!gyroBiasFound && !sensorsCalibrationSampleIsStable(accelRaw.x,
+                                                            accelRaw.y,
+                                                            accelRaw.z)) {
+        sensorsResetBiasCalibration();
+    } else {
+        /* sensors step 2.2 Calculates the gyro bias first when the variance
+         * is below threshold. */
+        gyroBiasFound = processGyroBias(gyroRaw.x, gyroRaw.y, gyroRaw.z, &gyroBias);
+    }
 #endif
 
     /*sensors step 2.3 Calculates the acc scale when platform is steady */
-    if (gyroBiasFound) {
+    if (gyroBiasFound && sensorsCalibrationSampleIsStable(accelRaw.x,
+                                                          accelRaw.y,
+                                                          accelRaw.z)) {
         processAccScale(accelRaw.x, accelRaw.y, accelRaw.z);
     }
 
     /* sensors step 2.4 convert  digtal value to physical angle */
 #ifdef CONFIG_TARGET_ESPLANE_V1
     //sensorData.gyro.x = (gyroRaw.x - gyroBias.x) * SENSORS_DEG_PER_LSB_CFG;
+    /* Match the coordinate convention produced by the original MPU6050
+     * driver. The controllers already apply their legacy pitch adjustment,
+     * so do not introduce a second sign convention here.
+     */
     sensorData.gyro.x = -(gyroRaw.x - gyroBias.x) * SENSORS_DEG_PER_LSB_CFG;
 #else
     sensorData.gyro.x = -(gyroRaw.x - gyroBias.x) * SENSORS_DEG_PER_LSB_CFG;
@@ -395,10 +449,9 @@ void processAccGyroMeasurements(const uint8_t *buffer)
     applyAxis3fLpf((lpf2pData *)(&gyroLpf), &sensorData.gyro);
 
 #ifdef CONFIG_TARGET_ESPLANE_V1
-    //accScaled.x = (accelRaw.x) * SENSORS_G_PER_LSB_CFG / accScale;
     accScaled.x = -(accelRaw.x) * SENSORS_G_PER_LSB_CFG / accScale;
 #else
-    accScaled.x = -(accelRaw.x) * SENSORS_G_PER_LSB_CFG / accScale;   
+    accScaled.x = -(accelRaw.x) * SENSORS_G_PER_LSB_CFG / accScale;
 #endif
 
     accScaled.y = (accelRaw.y) * SENSORS_G_PER_LSB_CFG / accScale;
@@ -408,7 +461,27 @@ void processAccGyroMeasurements(const uint8_t *buffer)
     sensorsAccAlignToGravity(&accScaled, &sensorData.acc);
     applyAxis3fLpf((lpf2pData *)(&accLpf), &sensorData.acc);
 }
-static void sensorsDeviceInit(void)
+static bool configureMpu6050(void)
+{
+    if (!i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_PWR_MGMT_1,
+                         1U << MPU6050_PWR1_DEVICE_RESET_BIT)) {
+        return false;
+    }
+    vTaskDelay(M2T(100));
+    if (!i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_PWR_MGMT_1,
+                         MPU6050_CLOCK_PLL_XGYRO)) {
+        return false;
+    }
+    vTaskDelay(M2T(200));
+    return i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_CONFIG, MPU6050_DLPF_BW_42) &&
+           i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_SMPLRT_DIV, 0) &&
+           i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_GYRO_CONFIG, MPU6050_GYRO_FS_2000 << 3) &&
+           i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_ACCEL_CONFIG, MPU6050_ACCEL_FS_16 << 3) &&
+           i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_INT_PIN_CFG, 0) &&
+           i2cdevWriteByte(I2C0_DEV, mpuAddress, MPU6050_RA_INT_ENABLE, 1U << MPU6050_INTERRUPT_DATA_RDY_BIT);
+}
+
+static bool sensorsDeviceInit(void)
 {
     isMagnetometerPresent = false;
     isBarometerPresent = false;
@@ -418,66 +491,54 @@ static void sensorsDeviceInit(void)
         vTaskDelay(M2T(50));
     };
 
-    i2cdevInit(I2C0_DEV);
-    mpu6050Init(I2C0_DEV);
-
-    if (mpu6050TestConnection() == true) {
-        DEBUG_PRINTI("MPU6050 I2C connection [OK].\n");
-    } else {
-        DEBUG_PRINTE("MPU6050 I2C connection [FAIL].\n");
-        // Please check your hardware !
-        assert(0);
-    }
-
-    mpu6050Reset();
-    vTaskDelay(M2T(50));
-    // Activate mpu6050
-    mpu6050SetSleepEnabled(false);
-    // Delay until registers are reset
-    vTaskDelay(M2T(100));
-    // Set x-axis gyro as clock source
-    mpu6050SetClockSource(MPU6050_CLOCK_PLL_XGYRO);
-    // Delay until clock is set and stable
-    vTaskDelay(M2T(200));
-    // Enable temp sensor
-    mpu6050SetTempSensorEnabled(true);
-    // Disable interrupts
-    mpu6050SetIntEnabled(false);
-    // Connect the MAG and BARO to the main I2C bus
-    mpu6050SetI2CBypassEnabled(true);
-    // Set gyro full scale range
-    mpu6050SetFullScaleGyroRange(SENSORS_GYRO_FS_CFG);
-    // Set accelerometer full scale range
-    mpu6050SetFullScaleAccelRange(SENSORS_ACCEL_FS_CFG);
-
-    // Set digital low-pass bandwidth for gyro and acc
-    // board ESP32_S2_DRONE_V1_2 has more vibrations, bandwidth should be lower
-#ifdef SENSORS_MPU6050_DLPF_256HZ
-    // 256Hz digital low-pass filter only works with little vibrations
-    // Set output rate (15): 8000 / (1 + 7) = 1000Hz
-    mpu6050SetRate(7);
-    // Set digital low-pass bandwidth
-    mpu6050SetDLPFMode(MPU6050_DLPF_BW_256);
-#elif defined(CONFIG_TARGET_ESP32_S2_DRONE_V1_2)
-    // To low DLPF bandwidth might cause instability and decrease agility
-    // but it works well for handling vibrations and unbalanced propellers
-    // Set output rate (1): 1000 / (1 + 0) = 1000Hz
-    mpu6050SetRate(0);
-    mpu6050SetDLPFMode(MPU6050_DLPF_BW_42);
-    // Init second order filer for accelerometer
-    for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&gyroLpf[i], 1000, GYRO_LPF_CUTOFF_FREQ);
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
-    }
-#else
-    mpu6050SetRate(0);
-    mpu6050SetDLPFMode(MPU6050_DLPF_BW_98);
-    // Init second order filer for accelerometer
-    for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&gyroLpf[i], 1000, GYRO_LPF_CUTOFF_FREQ);
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
-    }
+    const int pinOrders[][2] = {
+        { CONFIG_I2C0_PIN_SDA, CONFIG_I2C0_PIN_SCL },
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+        { CONFIG_I2C0_PIN_SCL, CONFIG_I2C0_PIN_SDA },
 #endif
+    };
+    imuType = IMU_NONE;
+    for (size_t order = 0; order < sizeof(pinOrders) / sizeof(pinOrders[0]) &&
+                           imuType == IMU_NONE; ++order) {
+        const int sda = pinOrders[order][0];
+        const int scl = pinOrders[order][1];
+        if (!i2cdrvConfigureSensorPins(sda, scl)) {
+            continue;
+        }
+        lsm6dsv16xInit(I2C0_DEV);
+        if (lsm6dsv16xTestConnection()) {
+            imuType = IMU_LSM6DSV16X;
+        } else {
+            for (uint8_t address = MPU6050_ADDRESS_AD0_LOW; address <= MPU6050_ADDRESS_AD0_HIGH; ++address) {
+                if (readMpuIdentity(address)) {
+                    mpuAddress = address;
+                    imuType = IMU_MPU6050;
+                    break;
+                }
+            }
+        }
+        if (imuType != IMU_NONE) {
+            const unsigned address = imuType == IMU_MPU6050 ? mpuAddress : lsm6dsv16xGetAddress();
+            DEBUG_PRINTI("Detected %s at 0x%02X (SDA GPIO%d, SCL GPIO%d)\n",
+                         imuType == IMU_MPU6050 ? "MPU6050" : "LSM6DSV16X", address, sda, scl);
+        }
+    }
+    if (imuType == IMU_NONE) {
+        DEBUG_PRINTE("No supported IMU found; flight disabled.\n");
+        return false;
+    }
+
+    const bool useMpu = imuType == IMU_MPU6050;
+    if (!(useMpu ? configureMpu6050() : lsm6dsv16xConfigure())) {
+        DEBUG_PRINTE("IMU configuration failed; flight disabled.\n");
+        return false;
+    }
+    gyroDegreesPerLsb = useMpu ? (1.0f / 16.4f) : 0.07f;
+    const float odr = useMpu ? SENSORS_MPU6050_ODR_HZ : SENSORS_LSM6DSV16X_ODR_HZ;
+    for (uint8_t i = 0; i < 3; i++) {
+        lpf2pInit(&gyroLpf[i], odr, GYRO_LPF_CUTOFF_FREQ);
+        lpf2pInit(&accLpf[i], odr, ACCEL_LPF_CUTOFF_FREQ);
+    }
 
 #ifdef SENSORS_ENABLE_MAG_HM5883L
     hmc5883lInit(I2C0_DEV);
@@ -556,70 +617,7 @@ static void sensorsDeviceInit(void)
     cosRoll = cosf(ROLL_CALIB * (float)M_PI / 180);
     sinRoll = sinf(ROLL_CALIB * (float)M_PI / 180);
     DEBUG_PRINTI("pitch_calib = %f,roll_calib = %f",PITCH_CALIB,ROLL_CALIB);
-}
-
-static void sensorsSetupSlaveRead(void)
-{
-    // Now begin to set up the slaves
-#ifdef SENSORS_MPU6050_DLPF_256HZ
-    // As noted in registersheet 4.4: "Data should be sampled at or above sample rate;
-    // SMPLRT_DIV is only used for 1kHz internal sampling." Slowest update rate is then 500Hz.
-    mpu6050SetSlave4MasterDelay(15); // read slaves at 500Hz = (8000Hz / (1 + 15))
-#else
-    mpu6050SetSlave4MasterDelay(9); // read slaves at 100Hz = (500Hz / (1 + 4))
-#endif
-
-    mpu6050SetI2CBypassEnabled(false);
-    mpu6050SetWaitForExternalSensorEnabled(true);     // the slave data isn't so important for the state estimation
-    mpu6050SetInterruptMode(0);                       // active high
-    mpu6050SetInterruptDrive(0);                      // push pull
-    mpu6050SetInterruptLatch(0);                      // latched until clear
-    mpu6050SetInterruptLatchClear(1);                 // cleared on any register read
-    mpu6050SetSlaveReadWriteTransitionEnabled(false); // Send a stop at the end of a slave read
-    mpu6050SetMasterClockSpeed(13);                   // Set i2c speed to 400kHz
-
-#ifdef SENSORS_ENABLE_MAG_HM5883L
-
-    if (isMagnetometerPresent) {
-        // Set registers for mpu6050 master to read from
-        mpu6050SetSlaveAddress(0, 0x80 | HMC5883L_ADDRESS);        // set the magnetometer to Slave 0, enable read
-        mpu6050SetSlaveRegister(0, HMC5883L_RA_MODE);       // read the magnetometer heading register
-        mpu6050SetSlaveDataLength(0, SENSORS_MAG_BUFF_LEN); // hmc5883l:model,x,z,y,status ak8963:read 8 bytes (ST1, x, y, z heading, ST2 (overflow check))
-        mpu6050SetSlaveDelayEnabled(0, true);
-        mpu6050SetSlaveEnabled(0, true);
-        DEBUG_PRINTD("mpu6050SetSlaveAddress HMC5883L done \n");
-    }
-
-#endif
-
-#ifdef SENSORS_ENABLE_PRESSURE_MS5611
-
-    if (isBarometerPresent) {
-        // Configure the LPS25H as a slave and enable read
-        // Setting up two reads works for LPS25H fifo avg filter as well as the
-        // auto inc wraps back to LPS25H_PRESS_OUT_L after LPS25H_PRESS_OUT_H is read.
-        mpu6050SetSlaveAddress(1, 0x80 | MS5611_ADDR_CSB_LOW);
-        mpu6050SetSlaveRegister(1, MS5611_D1);
-        mpu6050SetSlaveDataLength(1, MS5611_D1D2_SIZE);
-        mpu6050SetSlaveDelayEnabled(1, true);
-        mpu6050SetSlaveEnabled(1, true);
-
-        mpu6050SetSlaveAddress(2, 0x80 | MS5611_ADDR_CSB_LOW); //temperature
-        mpu6050SetSlaveRegister(2, MS5611_D2);
-        mpu6050SetSlaveDataLength(2, MS5611_D1D2_SIZE);
-        mpu6050SetSlaveDelayEnabled(2, true);
-        mpu6050SetSlaveEnabled(2, true);
-        DEBUG_PRINTD("mpu6050SetSlaveAddress MS5611 done \n");
-    }
-
-#endif
-
-    // Enable sensors after configuration
-    mpu6050SetI2CMasterModeEnabled(true);
-
-    mpu6050SetIntDataReadyEnabled(true);
-
-    DEBUG_PRINTD("sensorsSetupSlaveRead done \n");
+    return true;
 }
 
 static void sensorsTaskInit(void)
@@ -637,6 +635,7 @@ static void IRAM_ATTR sensors_inta_isr_handler(void *arg)
 {
     portBASE_TYPE xHigherPriorityTaskWoken = pdFALSE;
     imuIntTimestamp = usecTimestamp(); //This function returns the number of microseconds since esp_timer was initialized
+    lsm6dsv16xInterruptCount++;
     xSemaphoreGiveFromISR(sensorsDataReady, &xHigherPriorityTaskWoken);
 
     if (xHigherPriorityTaskWoken) {
@@ -687,8 +686,16 @@ void sensorsMpu6050Hmc5883lMs5611Init(void)
     }
 
     sensorsBiasObjInit(&gyroBiasRunning);
-    sensorsDeviceInit();
+
+    /* Install the GPIO ISR before enabling the LSM6 data-ready output.
+     * The LSM6 data-ready signal is latched until its output registers are
+     * read.  If the sensor is configured first, INT1 can already be high
+     * when the ISR is attached and no rising edge will ever be observed.
+     */
     sensorsInterruptInit();
+    if (!sensorsDeviceInit()) {
+        return;
+    }
     sensorsTaskInit();
     isInit = true;
 }
@@ -700,18 +707,12 @@ bool sensorsMpu6050Hmc5883lMs5611Test(void)
 
     if (!isInit) {
         DEBUG_PRINTE("Error while initializing sensor task\r\n");
-        testStatus = false;
+        return false;
     }
 
-    // Try for 3 seconds so the quad has stabilized enough to pass the test
-    for (int i = 0; i < 300; i++) {
-        if (mpu6050SelfTest() == true) {
-            isMpu6050TestPassed = true;
-            break;
-        } else {
-            vTaskDelay(M2T(10));
-        }
-    }
+    // Verify that the selected IMU still responds before starting the system.
+    isMpu6050TestPassed = imuType == IMU_MPU6050 ?
+                         readMpuIdentity(mpuAddress) : lsm6dsv16xTestConnection();
 
     testStatus &= isMpu6050TestPassed;
 
@@ -838,6 +839,27 @@ static void sensorsBiasObjInit(BiasObj *bias)
     bias->bufHead = bias->buffer;
 }
 
+static void sensorsResetBiasCalibration(void)
+{
+    sensorsBiasObjInit(&gyroBiasRunning);
+    gyroBiasRunning.isBiasValueFound = false;
+    gyroBiasFound = false;
+    gyroBias.x = 0.0f;
+    gyroBias.y = 0.0f;
+    gyroBias.z = 0.0f;
+}
+
+static bool sensorsCalibrationSampleIsStable(int16_t ax, int16_t ay, int16_t az)
+{
+    const float accelerationMagnitude = sqrtf(
+        powf(ax * SENSORS_G_PER_LSB_CFG, 2.0f) +
+        powf(ay * SENSORS_G_PER_LSB_CFG, 2.0f) +
+        powf(az * SENSORS_G_PER_LSB_CFG, 2.0f));
+
+    return accelerationMagnitude >= CALIBRATION_ACCEL_MIN_G &&
+           accelerationMagnitude <= CALIBRATION_ACCEL_MAX_G;
+}
+
 /**
  * Calculates the variance and mean for the bias buffer.
  */
@@ -939,13 +961,16 @@ bool sensorsMpu6050Hmc5883lMs5611ManufacturingTest(void)
     float pitch, roll;
     uint32_t startTick = xTaskGetTickCount();
 
-    testStatus = mpu6050SelfTest();
+    testStatus = isInit && (imuType == IMU_MPU6050 ?
+                            readMpuIdentity(mpuAddress) : lsm6dsv16xTestConnection());
 
     if (testStatus) {
         sensorsBiasObjInit(&gyroBiasRunning);
 
         while (xTaskGetTickCount() - startTick < SENSORS_VARIANCE_MAN_TEST_TIMEOUT) {
-            mpu6050GetMotion6(&a.y, &a.x, &a.z, &g.y, &g.x, &g.z);
+            if (!readImuSample(&a, &g)) {
+                return false;
+            }
 
             if (processGyroBias(g.x, g.y, g.z, &gyroBias)) {
                 gyroBiasFound = true;
@@ -1013,27 +1038,16 @@ void sensorsMpu6050Hmc5883lMs5611SetAccMode(accModes accMode)
     switch (accMode)
     {
     case ACC_MODE_PROPTEST:
-        mpu6050SetRate(7);
-        mpu6050SetDLPFMode(MPU6050_DLPF_BW_256);
         for (uint8_t i = 0; i < 3; i++)
         {
-            lpf2pInit(&accLpf[i], 1000, 250);
+            lpf2pInit(&accLpf[i], 960, 250);
         }
         break;
     case ACC_MODE_FLIGHT:
     default:
-        mpu6050SetRate(0);
-#ifdef CONFIG_TARGET_ESP32_S2_DRONE_V1_2
-        mpu6050SetDLPFMode(MPU6050_DLPF_BW_42);
         for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
+            lpf2pInit(&accLpf[i], 960, ACCEL_LPF_CUTOFF_FREQ);
         }
-#else
-        mpu6050SetDLPFMode(MPU6050_DLPF_BW_98);
-        for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
-        }
-#endif
         break;
     }
 }
@@ -1065,6 +1079,8 @@ PARAM_GROUP_STOP(imu_sensors)
 PARAM_GROUP_START(imu_tests)
 PARAM_ADD(PARAM_UINT8 | PARAM_RONLY, mpu6050, &isMpu6050TestPassed)
 PARAM_ADD(PARAM_UINT8 | PARAM_RONLY, HMC5883L, &isMagnetometerPresent)
+#ifdef SENSORS_ENABLE_FLOW_PMW3901
 PARAM_ADD(PARAM_UINT8 | PARAM_RONLY, pmw3901, &isPmw3901Present)
+#endif
 PARAM_ADD(PARAM_UINT8 | PARAM_RONLY, MS5611, &isBarometerPresent) // TODO: Rename MS5611 to LPS25H. Client needs to be updated at the same time.
 PARAM_GROUP_STOP(imu_tests)

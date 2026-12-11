@@ -30,6 +30,8 @@
 #include "sensors.h"
 
 void sensorsMpu6050Hmc5883lMs5611Init(void);
+bool sensorsUsingMpu6050(void);
+bool sensorsPrimaryImuReady(void);
 bool sensorsMpu6050Hmc5883lMs5611Test(void);
 bool sensorsMpu6050Hmc5883lMs5611AreCalibrated(void);
 bool sensorsMpu6050Hmc5883lMs5611ManufacturingTest(void);
